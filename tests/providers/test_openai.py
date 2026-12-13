@@ -19,13 +19,14 @@ def page(results, *, has_more=False, next_page=None):
     }
 
 
-def result(value, line_item, project_id=None, api_key_id=None):
+def result(value, line_item, project_id=None, api_key_id=None, **extra):
     return {
         "object": "organization.costs.result",
         "amount": {"value": value, "currency": "usd"},
         "line_item": line_item,
         "project_id": project_id,
         "api_key_id": api_key_id,
+        **extra,
     }
 
 
@@ -42,6 +43,10 @@ def test_parse_maps_line_items_and_skips_zero():
         ("input", CostKind.INPUT),
         ("output", CostKind.OUTPUT),
         ("cached input", CostKind.CACHE_READ),
+        ("input_tokens", CostKind.INPUT),
+        ("output_tokens", CostKind.OUTPUT),
+        ("cached_input_tokens", CostKind.CACHE_READ),
+        ("input_cache_write_tokens", CostKind.CACHE_WRITE),
         ("web search tool calls", CostKind.TOOLS),
         ("fine-tuning", CostKind.OTHER),
     ],
@@ -112,3 +117,39 @@ def test_directory_walks_projects_and_their_keys_with_pagination():
     names = provider.directory()
     assert names.projects == {"proj_a": "Alpha", "proj_b": "Beta"}
     assert names.api_keys == {"key_1": "prod", "key_2": "sk-...abcd"}
+
+
+@pytest.mark.parametrize(
+    ("token_type", "kind"),
+    [
+        ("input", CostKind.INPUT),
+        ("output", CostKind.OUTPUT),
+        ("input_cached", CostKind.CACHE_READ),
+        ("input_cache_write_30m", CostKind.CACHE_WRITE),
+        ("input_cache_write_12h", CostKind.CACHE_WRITE),
+    ],
+)
+def test_token_type_field_wins_over_line_item(token_type, kind):
+    assert normalize_kind("something unrelated", token_type) is kind
+
+
+def test_parse_uses_documented_result_shape():
+    # Shape from the API reference: model and token_type are their own fields.
+    [r] = parse_costs_page(
+        page([result(0.06, "gpt-6.3-astra, input_tokens", model="gpt-6.3-astra", token_type="input")])
+    )
+    assert (r.model, r.kind) == ("gpt-6.3-astra", CostKind.INPUT)
+
+
+def test_directory_asks_for_revoked_keys_too():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if request.url.path.endswith("/projects"):
+            return httpx.Response(200, json={"data": [{"id": "proj_a", "name": "Alpha"}], "has_more": False})
+        return httpx.Response(200, json={"data": [], "has_more": False})
+
+    OpenAICostProvider("k", client=httpx.Client(transport=httpx.MockTransport(handler))).directory()
+    keys_call = seen[1].url.params
+    assert (keys_call["status"], keys_call["owner_project_access"]) == ("all", "any")

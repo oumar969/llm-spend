@@ -24,22 +24,37 @@ PROJECTS_URL = f"{BASE_URL}/projects"
 MAX_BUCKETS_PER_PAGE = 180
 LIST_PAGE_SIZE = 100
 
-_KIND_BY_DETAIL = {
+# The `token_type` field on each cost result (input, output, input_cached,
+# input_cache_write_30m, input_cache_write_12h, total).
+_KIND_BY_TOKEN_TYPE = {
     "input": CostKind.INPUT,
     "output": CostKind.OUTPUT,
-    "cached input": CostKind.CACHE_READ,
-    "cached_input": CostKind.CACHE_READ,
+    "input_cached": CostKind.CACHE_READ,
 }
 
 
-def normalize_kind(detail: str) -> CostKind:
-    d = detail.strip().lower()
-    if d in _KIND_BY_DETAIL:
-        return _KIND_BY_DETAIL[d]
-    if "cache" in d:
-        return CostKind.CACHE_READ
+def normalize_kind(detail: str, token_type: str | None = None) -> CostKind:
+    """Map a cost result to a CostKind.
+
+    Prefers the `token_type` field. Falls back to the text after the comma in
+    `line_item`, e.g. "input_tokens", "cached input", "web search tool calls".
+    """
+    if token_type:
+        t = token_type.strip().lower()
+        if t in _KIND_BY_TOKEN_TYPE:
+            return _KIND_BY_TOKEN_TYPE[t]
+        if t.startswith("input_cache_write"):
+            return CostKind.CACHE_WRITE
+    d = detail.strip().lower().replace("_", " ")
+    if "cache" in d or "cached" in d:
+        return CostKind.CACHE_WRITE if "write" in d else CostKind.CACHE_READ
     if "search" in d or "tool" in d or "interpreter" in d:
         return CostKind.TOOLS
+    words = d.removesuffix(" tokens")
+    if words == "input":
+        return CostKind.INPUT
+    if words == "output":
+        return CostKind.OUTPUT
     return CostKind.OTHER
 
 
@@ -72,7 +87,7 @@ def parse_costs_page(payload: dict[str, Any]) -> list[CostRecord]:
                     day=day,
                     provider=OpenAICostProvider.NAME,
                     model=result.get("model") or model,
-                    kind=normalize_kind(detail),
+                    kind=normalize_kind(detail, result.get("token_type")),
                     usd=usd,
                     detail=result.get("line_item") or "",
                     project_id=result.get("project_id"),
@@ -130,7 +145,10 @@ class OpenAICostProvider:
         with self._session() as client:
             for project in self._list(client, PROJECTS_URL, {"include_archived": "true"}):
                 projects[project["id"]] = project.get("name") or project["id"]
-                for key in self._list(client, f"{PROJECTS_URL}/{project['id']}/api_keys", {}):
+                # status=all and owner_project_access=any: revoked keys and keys of people
+                # who left still have spend in the history, and should keep their names.
+                key_params = {"status": "all", "owner_project_access": "any"}
+                for key in self._list(client, f"{PROJECTS_URL}/{project['id']}/api_keys", key_params):
                     keys[key["id"]] = key.get("name") or key.get("redacted_value") or key["id"]
         return Directory(projects, keys)
 
